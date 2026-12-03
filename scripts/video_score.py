@@ -23,6 +23,9 @@ PIECE_H         = 110     # each split piece of a long line is about this tall (
 RING_DARK_MAX   = 0.12    # kerb stripes sit next to BLACK paint; real markings sit on mid-grey road. Max share of dark pixels around a blob
 DARK_LEVEL      = 55      # grey level below which a pixel counts as 'black'
 KERB_MAX_AREA   = 700     # the kerb test only applies to small blobs, so long edge lines beside a dark kerb survive
+YEL_S_MIN       = 60      # yellow: minimum colour saturation (lower = accepts paler yellow)
+YEL_V_MIN       = 80      # yellow: minimum brightness
+EDGE_TRIM       = 8       # ignore yellow within this many bird's-eye pixels of the left/right border
 TOPHAT_K        = 31      # bird's-eye: size of the "local background" window (bigger = ignores wider things)
 BRIGHT_MIN      = 40      # how much brighter than local background paint must be (0-255)
 MIN_AREA        = 40      # bird's-eye component minimum area (pixels)
@@ -118,6 +121,21 @@ def drop_in_vehicles(pred, vehicles):
         keep.append((x, y, w, h))
     return keep
 
+# ===================== 2b. TRAINED MODEL (YOLO fine-tuned on YOUR labels) =====================
+MODEL_CROP_Y = 850   # must match prepare_yolo_dataset.py
+class ModelDetector:
+    def __init__(self, weights, conf=0.25, nms_iou=0.7):
+        from ultralytics import YOLO
+        self.m = YOLO(weights); self.conf = conf; self.nms_iou = nms_iou
+    def detect(self, img):
+        crop = img[MODEL_CROP_Y:]
+        r = self.m.predict(crop, conf=self.conf, iou=self.nms_iou, imgsz=1280, verbose=False)[0]
+        out = []
+        for x0, y0, x1, y1 in r.boxes.xyxy.cpu().numpy():
+            b = (int(x0), int(y0) + MODEL_CROP_Y, int(x1 - x0), int(y1 - y0))
+            if b[1] + b[3] / 2 >= ZONE_Y: out.append(b)
+        return out
+
 # ===================== 2. DETECTOR =====================
 class Detector:
     def __init__(self, calib_path):
@@ -140,7 +158,8 @@ class Detector:
         white = tophat > BRIGHT_MIN
         # Yellow paint: hue band in HSV, with decent saturation
         hsv = cv2.cvtColor(bev, cv2.COLOR_BGR2HSV)
-        yellow = cv2.inRange(hsv, (15, 90, 110), (35, 255, 255)) > 0
+        yellow = cv2.inRange(hsv, (15, YEL_S_MIN, YEL_V_MIN), (38, 255, 255)) > 0   # faded yellow paint is pale, so thresholds are loose
+        yellow[:, :EDGE_TRIM] = False; yellow[:, -EDGE_TRIM:] = False          # the warp smears colour at the image border
         mask = (white | yellow).astype(np.uint8) * 255
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         n, lab, st, _ = cv2.connectedComponentsWithStats(mask, 8)
@@ -214,15 +233,19 @@ def main():
     ap.add_argument('--frames', required=True); ap.add_argument('--labels', nargs='+', required=True)
     ap.add_argument('--calib', default='calibration.json'); ap.add_argument('--segs', nargs='+', required=True)
     ap.add_argument('--out', default='results'); ap.add_argument('--save', type=int, default=12)
+    ap.add_argument('--model', default='', help='path to your trained best.pt; if given it REPLACES the classical detector')
+    ap.add_argument('--conf', type=float, default=0.25, help='model confidence threshold (higher = fewer false alarms, lower = fewer misses)')
+    ap.add_argument('--nms-iou', type=float, default=0.7, help='duplicate removal: boxes overlapping more than this are merged. LOWER = stricter (try 0.3-0.5 when using a low --conf)')
     ap.add_argument('--vehicles', default='', help='path to yolov8n.pt; if given, detections inside cars/buses/people are ignored')
     ap.add_argument('--show', nargs='*', default=[], help='frame names to always save a picture for, e.g. seg2_0033.jpg')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    det = Detector(a.calib)
+    cdet = Detector(a.calib); det = ModelDetector(a.model, a.conf, a.nms_iou) if a.model else cdet
+    print('Detector:', ('TRAINED MODEL ' + a.model + f'  conf={a.conf} nms_iou={a.nms_iou}') if a.model else 'classical CV')
     vf = VehicleFinder(a.vehicles) if a.vehicles else None
     raw, nomark = load_labels(a.labels)
     stats = collections.Counter()
-    gt_all = clean_labels(raw, det.vpx, stats)
+    gt_all = clean_labels(raw, cdet.vpx, stats)
     print("Label cleaning:", dict(stats))
     print("Vehicle filter:", "ON (" + a.vehicles + ")" if vf else "OFF  (add --vehicles yolov8n.pt to turn it on)")
     removed = 0
