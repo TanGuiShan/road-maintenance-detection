@@ -14,3 +14,8 @@ __pycache__/
 
 # Secrets: never commit your API key
 .env
+
+*.pt
+*.zip
+models/
+yolo_markings/
